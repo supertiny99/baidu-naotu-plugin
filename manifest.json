@@ -19,7 +19,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["official_export.b64"],
+      "resources": ["official_export.b64", "vendor/jszip.min.js", "vendor/FileSaver.min.js"],
       "matches": ["https://naotu.baidu.com/*"]
     }
   ],

@@ -1,6 +1,414 @@
 const OFFICIAL_EXPORT_B64_RESOURCE_PATH = 'official_export.b64';
 
 /**
+ * 全量导出（KM 源文件）：递归目录树 + bos/open 获取内容 + JSZip 打包。
+ * 目标：完全不依赖远端 CDN。
+ */
+async function injectedRunAllKmExport(options) {
+  const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
+
+  /**
+   * 在页面侧尽量从 DOM 中获取 csrf_token（兼容未显式传入 token 的场景）
+   * @returns {string | null}
+   */
+  function getCsrfTokenFromDom() {
+    const input = document.querySelector('#csrf_token');
+    if (input && typeof input.value === 'string' && input.value.trim()) {
+      return input.value.trim();
+    }
+
+    const other = document.querySelector('input[name="csrf_token"]');
+    if (other && typeof other.value === 'string' && other.value.trim()) {
+      return other.value.trim();
+    }
+
+    return null;
+  }
+
+  /**
+   * @param {{ stage: string, message: string }} detail
+   */
+  function emitProgress(detail) {
+    try {
+      window.dispatchEvent(new CustomEvent(progressEventName, { detail }));
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * @param {string} url
+   * @returns {Promise<void>}
+   */
+  function loadScript(url) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = url;
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error(`Failed to load script: ${url}`));
+      document.head.appendChild(script);
+    });
+  }
+
+  /**
+   * @param {Record<string, string>} data
+   */
+  function toFormBody(data) {
+    const body = new URLSearchParams();
+    Object.entries(data).forEach(([k, v]) => {
+      if (v === undefined || v === null) {
+        return;
+      }
+      body.set(k, String(v));
+    });
+    return body;
+  }
+
+  /**
+   * @param {string} path
+   * @param {Record<string, string>} data
+   */
+  async function postJson(path, data) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      credentials: 'include',
+      body: toFormBody(data),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  function safePathSegment(name) {
+    return String(name || 'naotu')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  try {
+    const csrfToken = options?.csrfToken || getCsrfTokenFromDom();
+    const jszipUrl = options?.jszipUrl;
+    const fileSaverUrl = options?.fileSaverUrl;
+
+    if (!csrfToken) {
+      throw new Error('未找到 csrf_token（请确保已登录且停留在 /home 页面）');
+    }
+    if (!jszipUrl || !fileSaverUrl) {
+      throw new Error('缺少本地依赖脚本 URL');
+    }
+
+    emitProgress({ stage: 'START', message: '开始全量导出（KM）...' });
+
+    if (!window.JSZip) {
+      emitProgress({ stage: 'LOAD_JSZIP', message: '正在加载 JSZip（本地）...' });
+      await loadScript(jszipUrl);
+    }
+    if (!window.saveAs) {
+      emitProgress({ stage: 'LOAD_FILESAVER', message: '正在加载 FileSaver（本地）...' });
+      await loadScript(fileSaverUrl);
+    }
+
+    const rootRes = await postJson('/bos/get_root_dir', { csrf_token: csrfToken });
+    if (rootRes?.errno !== 0 || !rootRes?.data?.file_guid) {
+      throw new Error(rootRes?.msg || '获取根目录失败');
+    }
+    const rootGuid = rootRes.data.file_guid;
+
+    const files = [];
+
+    /**
+     * @param {string} dirGuid
+     * @param {string} parentPath
+     */
+    const walk = async (dirGuid, parentPath) => {
+      const lsRes = await postJson('/bos/ls', { dirGuid, csrf_token: csrfToken });
+      if (lsRes?.errno !== 0 || !Array.isArray(lsRes?.data)) {
+        throw new Error(lsRes?.msg || `列目录失败：${dirGuid}`);
+      }
+
+      for (const item of lsRes.data) {
+        const name = safePathSegment(item.file_name);
+        const ext = item.ext_name || '';
+        const path = parentPath ? `${parentPath}/${name}${ext}` : `${name}${ext}`;
+
+        if (item.file_type === 'directory') {
+          const nextParent = parentPath ? `${parentPath}/${name}` : name;
+          // eslint-disable-next-line no-await-in-loop
+          await walk(item.file_guid, nextParent);
+          continue;
+        }
+
+        files.push({ guid: item.file_guid, path });
+      }
+    };
+
+    await walk(rootGuid, '');
+
+    emitProgress({ stage: 'LIST_READY', message: `待导出文件数：${files.length}` });
+
+    const zip = new window.JSZip();
+    for (let index = 0; index < files.length; index += 1) {
+      const f = files[index];
+      emitProgress({ stage: 'OPEN', message: `正在读取 (${index + 1}/${files.length})：${f.path}` });
+
+      // eslint-disable-next-line no-await-in-loop
+      const openRes = await postJson('/bos/open', { fileGuid: f.guid, csrf_token: csrfToken });
+      if (openRes?.errno !== 0 || !openRes?.data?.content) {
+        throw new Error(openRes?.msg || `打开脑图失败：${f.guid}`);
+      }
+
+      zip.file(f.path, String(openRes.data.content));
+    }
+
+    emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
+    const zipBlob = await zip.generateAsync({ type: 'blob' });
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    window.saveAs(zipBlob, `naotu-all-km-${stamp}.zip`);
+    emitProgress({ stage: 'DONE', message: '已触发下载（请查看浏览器下载栏）' });
+  } catch (error) {
+    console.error('[Baidu NaoTu All Export] failed:', error);
+    try {
+      window.dispatchEvent(
+        new CustomEvent(progressEventName, { detail: { stage: 'ERROR', message: `全量导出失败：${String(error)}` } }),
+      );
+    } catch {
+      // ignore
+    }
+    alert(`全量导出失败：${String(error)}`);
+  }
+}
+
+/**
+ * 选中导出：使用 api.md 中的接口
+ * - bos/open 获取 km 内容（JSON 字符串）
+ * - xmind: home/export
+ * - km/md: 本地打包
+ */
+async function injectedRunSelected(payload) {
+  const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
+
+  /**
+   * 在页面侧尽量从 DOM 中获取 csrf_token（兼容未显式传入 token 的场景）
+   * @returns {string | null}
+   */
+  function getCsrfTokenFromDom() {
+    const input = document.querySelector('#csrf_token');
+    if (input && typeof input.value === 'string' && input.value.trim()) {
+      return input.value.trim();
+    }
+
+    const other = document.querySelector('input[name="csrf_token"]');
+    if (other && typeof other.value === 'string' && other.value.trim()) {
+      return other.value.trim();
+    }
+
+    return null;
+  }
+
+  /**
+   * @param {{ stage: string, message: string }} detail
+   */
+  function emitProgress(detail) {
+    try {
+      window.dispatchEvent(new CustomEvent(progressEventName, { detail }));
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * @param {string} url
+   * @returns {Promise<void>}
+   */
+  function loadScript(url) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = url;
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error(`Failed to load script: ${url}`));
+      document.head.appendChild(script);
+    });
+  }
+
+  /**
+   * @param {Record<string, string>} data
+   */
+  function toFormBody(data) {
+    const body = new URLSearchParams();
+    Object.entries(data).forEach(([k, v]) => {
+      if (v === undefined || v === null) {
+        return;
+      }
+      body.set(k, String(v));
+    });
+    return body;
+  }
+
+  /**
+   * @param {string} path
+   * @param {Record<string, string>} data
+   */
+  async function postJson(path, data) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      credentials: 'include',
+      body: toFormBody(data),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  /**
+   * @param {string} path
+   * @param {Record<string, string>} data
+   */
+  async function postBlob(path, data) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      credentials: 'include',
+      body: toFormBody(data),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return response.blob();
+  }
+
+  function safeFileName(name) {
+    return String(name || 'naotu')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function kmToMarkdown(kmObject) {
+    const lines = [];
+
+    /**
+     * @param {any} node
+     * @param {number} depth
+     */
+    const walk = (node, depth) => {
+      if (!node) {
+        return;
+      }
+      const text = node?.data?.text;
+      if (typeof text === 'string') {
+        const prefix = depth === 0 ? '# ' : `${'  '.repeat(depth - 1)}- `;
+        lines.push(`${prefix}${text}`);
+      }
+      const children = Array.isArray(node.children) ? node.children : [];
+      children.forEach((child) => walk(child, depth + 1));
+    };
+
+    walk(kmObject?.root, 0);
+    return lines.join('\n');
+  }
+
+  try {
+    const csrfToken = payload?.csrfToken || getCsrfTokenFromDom();
+    const fileGuids = Array.isArray(payload?.fileGuids) ? payload.fileGuids : [];
+    const format = payload?.format;
+    const jszipUrl = payload?.jszipUrl;
+    const fileSaverUrl = payload?.fileSaverUrl;
+
+    if (!csrfToken) {
+      throw new Error('缺少 csrfToken');
+    }
+    if (!fileGuids.length) {
+      throw new Error('未选择任何文件');
+    }
+    if (!['km', 'md', 'xmind'].includes(format)) {
+      throw new Error(`不支持的格式：${String(format)}`);
+    }
+
+    emitProgress({ stage: 'START_SELECTED', message: `开始导出选中项：${fileGuids.length} 个（${format}）` });
+
+    if (!jszipUrl || !fileSaverUrl) {
+      throw new Error('缺少本地依赖脚本 URL');
+    }
+
+    if (!window.JSZip) {
+      emitProgress({ stage: 'LOAD_JSZIP', message: '正在加载 JSZip...' });
+      await loadScript(jszipUrl);
+    }
+    if (!window.saveAs) {
+      emitProgress({ stage: 'LOAD_FILESAVER', message: '正在加载 FileSaver...' });
+      await loadScript(fileSaverUrl);
+    }
+
+    const zip = new window.JSZip();
+
+    for (let index = 0; index < fileGuids.length; index += 1) {
+      const fileGuid = fileGuids[index];
+      emitProgress({
+        stage: 'OPEN',
+        message: `正在读取文件内容 (${index + 1}/${fileGuids.length})...`,
+      });
+
+      // eslint-disable-next-line no-await-in-loop
+      const openRes = await postJson('/bos/open', { fileGuid, csrf_token: csrfToken });
+      if (openRes?.errno !== 0 || !openRes?.data?.content) {
+        throw new Error(openRes?.msg || `打开脑图失败：${fileGuid}`);
+      }
+
+      const fileNameBase = safeFileName(openRes.data.file_name || openRes.data.file_guid);
+      const kmContentStr = String(openRes.data.content);
+
+      if (format === 'km') {
+        zip.file(`${fileNameBase}.km`, kmContentStr);
+        continue;
+      }
+
+      let kmObject;
+      try {
+        kmObject = JSON.parse(kmContentStr);
+      } catch {
+        kmObject = null;
+      }
+
+      if (format === 'md') {
+        const md = kmToMarkdown(kmObject);
+        zip.file(`${fileNameBase}.md`, md || `# ${fileNameBase}`);
+        continue;
+      }
+
+      // xmind
+      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${fileGuids.length})...` });
+      const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+      // eslint-disable-next-line no-await-in-loop
+      const blob = await postBlob('/home/export', {
+        filename: `${fileNameBase}.xmind`,
+        type: 'xmind',
+        data: xmindData,
+        download: '1',
+        csrf_token: csrfToken,
+      });
+      zip.file(`${fileNameBase}.xmind`, blob);
+    }
+
+    emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
+    const zipBlob = await zip.generateAsync({ type: 'blob' });
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    window.saveAs(zipBlob, `naotu-selected-${format}-${stamp}.zip`);
+    emitProgress({ stage: 'DONE', message: '已触发下载（请查看浏览器下载栏）' });
+  } catch (error) {
+    console.error('[Baidu NaoTu Selected Export] failed:', error);
+    emitProgress({ stage: 'ERROR', message: `选中导出失败：${String(error)}` });
+    alert(`选中导出失败：${String(error)}`);
+  }
+}
+
+/**
  * 注意：chrome.scripting.executeScript({ func }) 注入时不会携带外层作用域。
  * 所以依赖加载函数必须写在注入函数内部，且需要通过 args 传入需要执行的脚本内容。
  */
@@ -92,7 +500,7 @@ async function injectedRun(source) {
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type !== 'RUN_BATCH_EXPORT') {
+  if (message?.type !== 'RUN_BATCH_EXPORT' && message?.type !== 'RUN_SELECTED_EXPORT') {
     return;
   }
 
@@ -110,17 +518,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return activeTab.id;
     })
     .then(async (tabId) => {
-      const url = chrome.runtime.getURL(OFFICIAL_EXPORT_B64_RESOURCE_PATH);
-      const response = await fetch(url);
-      if (!response.ok) {
-        throw new Error(`读取官方脚本失败：${response.status} ${response.statusText}`);
+      const jszipUrl = chrome.runtime.getURL('vendor/jszip.min.js');
+      const fileSaverUrl = chrome.runtime.getURL('vendor/FileSaver.min.js');
+
+      if (message?.type === 'RUN_SELECTED_EXPORT') {
+        const payload = {
+          ...(message?.payload || {}),
+          jszipUrl,
+          fileSaverUrl,
+        };
+
+        return chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          func: injectedRunSelected,
+          args: [payload],
+        });
       }
-      const base64 = await response.text();
+
+      // 全量导出改为走 bos 接口 + 本地 vendor 依赖，不再执行官方 eval（它会拉 CDN）。
+      const options = {
+        jszipUrl,
+        fileSaverUrl,
+      };
+
       return chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
-        func: injectedRun,
-        args: [base64],
+        func: injectedRunAllKmExport,
+        args: [options],
       });
     })
     .then(() => {

@@ -1,6 +1,95 @@
 const WIDGET_ID = 'baidu-naotu-export-widget';
 const EVENT_NAME = 'BAIDU_NAOTU_EXPORT_PROGRESS';
 
+const API_PATH = {
+  getRootDir: '/bos/get_root_dir',
+  ls: '/bos/ls',
+};
+
+function getCsrfToken() {
+  const candidates = [
+    document.querySelector('input[name="csrf_token"]'),
+    document.getElementById('csrf_token'),
+    document.getElementById('csrf-token'),
+    document.querySelector('meta[name="csrf-token"]'),
+  ];
+
+  for (const node of candidates) {
+    if (!node) {
+      continue;
+    }
+    const value = node.getAttribute('content') || node.value;
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+
+  return null;
+}
+
+async function postForm(url, data) {
+  const body = new URLSearchParams();
+  Object.entries(data).forEach(([k, v]) => {
+    if (v === undefined || v === null) {
+      return;
+    }
+    body.set(k, String(v));
+  });
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    },
+    credentials: 'include',
+    body,
+  });
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} ${response.statusText}`);
+  }
+
+  return response.json();
+}
+
+async function loadDirectoryTree(csrfToken) {
+  const rootRes = await postForm(API_PATH.getRootDir, { csrf_token: csrfToken });
+  if (rootRes?.errno !== 0 || !rootRes?.data?.file_guid) {
+    throw new Error(rootRes?.msg || '获取根目录失败');
+  }
+
+  const rootGuid = rootRes.data.file_guid;
+  const nodes = [];
+
+  const walk = async (dirGuid, depth, parentPath) => {
+    const res = await postForm(API_PATH.ls, { dirGuid, csrf_token: csrfToken });
+    if (res?.errno !== 0 || !Array.isArray(res?.data)) {
+      throw new Error(res?.msg || `列目录失败：${dirGuid}`);
+    }
+
+    for (const item of res.data) {
+      const name = `${item.file_name || ''}${item.ext_name || ''}`;
+      const path = parentPath ? `${parentPath}/${name}` : name;
+      nodes.push({
+        guid: item.file_guid,
+        name,
+        path,
+        fileType: item.file_type,
+        depth,
+      });
+
+      if (item.file_type === 'directory') {
+        // 深度优先
+        // eslint-disable-next-line no-await-in-loop
+        await walk(item.file_guid, depth + 1, path);
+      }
+    }
+  };
+
+  await walk(rootGuid, 0, '');
+  return { rootGuid, nodes };
+}
+
 function ensureWidget() {
   const existing = document.getElementById(WIDGET_ID);
   if (existing) {
@@ -16,7 +105,23 @@ function ensureWidget() {
       <button class="close" title="隐藏">×</button>
     </div>
     <div class="body">
-      <button class="run" type="button">批量导出</button>
+      <div class="row">
+        <button class="secondary" type="button" data-action="refresh">刷新目录</button>
+      </div>
+      <div class="row">
+        <select class="select" data-role="format">
+          <option value="km">KM（源文件）</option>
+          <option value="md">Markdown（简化）</option>
+          <option value="xmind">XMind（官方 export）</option>
+        </select>
+      </div>
+      <div class="row">
+        <button class="secondary" type="button" data-action="download-selected">下载选中</button>
+      </div>
+      <div class="file-list" data-role="list"></div>
+      <div class="row" style="margin-top: 10px;">
+        <button class="run" type="button">一键全量导出（原功能）</button>
+      </div>
       <div class="hint">建议在 https://naotu.baidu.com/home 登录后尽量不要刷新页面。</div>
       <div class="status"></div>
     </div>
@@ -26,6 +131,10 @@ function ensureWidget() {
 
   const closeButton = root.querySelector('.close');
   const runButton = root.querySelector('.run');
+  const refreshButton = root.querySelector('[data-action="refresh"]');
+  const downloadSelectedButton = root.querySelector('[data-action="download-selected"]');
+  const formatSelect = root.querySelector('[data-role="format"]');
+  const listEl = root.querySelector('[data-role="list"]');
   const statusEl = root.querySelector('.status');
 
   let tickerId = null;
@@ -69,10 +178,130 @@ function ensureWidget() {
 
   const setRunning = (isRunning) => {
     runButton.disabled = isRunning;
+    refreshButton.disabled = isRunning;
+    downloadSelectedButton.disabled = isRunning;
+  };
+
+  const setStatusOnly = (text) => {
+    lastMessage = text;
+    setStatus(text);
+  };
+
+  const getSelectedFileGuids = () => {
+    const inputs = listEl.querySelectorAll('input[type="checkbox"][data-guid]');
+    const guids = [];
+    inputs.forEach((input) => {
+      if (input.checked) {
+        guids.push(input.getAttribute('data-guid'));
+      }
+    });
+    return guids.filter(Boolean);
+  };
+
+  const renderList = (nodes) => {
+    listEl.innerHTML = '';
+    if (!nodes.length) {
+      listEl.textContent = '暂无文件';
+      return;
+    }
+
+    for (const node of nodes) {
+      const itemEl = document.createElement('label');
+      itemEl.className = 'file-item';
+      itemEl.style.paddingLeft = `${Math.min(6 + node.depth * 12, 60)}px`;
+
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.setAttribute('data-guid', node.guid);
+      checkbox.disabled = node.fileType !== 'file';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'name';
+      nameEl.textContent = node.name || node.guid;
+
+      const metaEl = document.createElement('span');
+      metaEl.className = 'meta';
+      metaEl.textContent = node.fileType === 'directory' ? 'dir' : 'file';
+
+      itemEl.appendChild(checkbox);
+      itemEl.appendChild(nameEl);
+      itemEl.appendChild(metaEl);
+      listEl.appendChild(itemEl);
+    }
   };
 
   closeButton.addEventListener('click', () => {
     root.style.display = 'none';
+  });
+
+  refreshButton.addEventListener('click', async () => {
+    const csrfToken = getCsrfToken();
+    if (!csrfToken) {
+      setStatusOnly('未找到 csrf_token：请确保已登录且停留在 /home 页面。');
+      return;
+    }
+
+    setRunning(true);
+    lastStage = 'REFRESH_LIST';
+    setStatusOnly('正在加载目录树...');
+
+    try {
+      const { nodes } = await loadDirectoryTree(csrfToken);
+      renderList(nodes);
+      lastStage = 'LIST_READY';
+      setStatusOnly(`目录加载完成，共 ${nodes.filter((n) => n.fileType === 'file').length} 个文件`);
+    } catch (error) {
+      setStatusOnly(`目录加载失败：${String(error)}`);
+    } finally {
+      setRunning(false);
+    }
+  });
+
+  downloadSelectedButton.addEventListener('click', async () => {
+    const csrfToken = getCsrfToken();
+    if (!csrfToken) {
+      setStatusOnly('未找到 csrf_token：请确保已登录且停留在 /home 页面。');
+      return;
+    }
+
+    const selected = getSelectedFileGuids();
+    if (!selected.length) {
+      setStatusOnly('请先勾选要下载的文件（文件夹不支持直接下载）。');
+      return;
+    }
+
+    const format = formatSelect.value;
+    setRunning(true);
+    lastStage = 'RUN_SELECTED';
+    lastMessage = `准备下载选中项：${selected.length} 个（格式：${format}）`;
+    setStatus(lastMessage);
+    startTicker();
+
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: 'RUN_SELECTED_EXPORT',
+        payload: {
+          fileGuids: selected,
+          format,
+          csrfToken,
+        },
+      });
+
+      if (!response?.ok) {
+        stopTicker();
+        setStatusOnly(response?.error || '触发失败：未知错误');
+        setRunning(false);
+        return;
+      }
+
+      lastStage = 'TRIGGERED';
+      lastMessage = '已触发选中导出，请稍候...';
+      setStatus(lastMessage);
+    } catch (error) {
+      stopTicker();
+      setStatusOnly(`触发失败：${String(error)}`);
+      setRunning(false);
+    }
   });
 
   runButton.addEventListener('click', async () => {

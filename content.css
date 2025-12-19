@@ -36,6 +36,16 @@
   padding: 10px 12px 12px;
 }
 
+#baidu-naotu-export-widget .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+#baidu-naotu-export-widget .row + .row {
+  margin-top: 8px;
+}
+
 #baidu-naotu-export-widget .run {
   width: 100%;
   height: 34px;
@@ -50,6 +60,65 @@
 #baidu-naotu-export-widget .run:disabled {
   background: #a0c3ff;
   cursor: not-allowed;
+}
+
+#baidu-naotu-export-widget .secondary {
+  width: 100%;
+  height: 34px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 8px;
+  cursor: pointer;
+  background: #fff;
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+}
+
+#baidu-naotu-export-widget .secondary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+#baidu-naotu-export-widget .select {
+  flex: 1;
+  height: 34px;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 13px;
+  outline: none;
+}
+
+#baidu-naotu-export-widget .file-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+#baidu-naotu-export-widget .file-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: rgba(0, 0, 0, 0.85);
+}
+
+#baidu-naotu-export-widget .file-item input {
+  margin: 0;
+}
+
+#baidu-naotu-export-widget .file-item .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#baidu-naotu-export-widget .file-item .meta {
+  margin-left: auto;
+  color: rgba(0, 0, 0, 0.45);
 }
 
 #baidu-naotu-export-widget .status {
