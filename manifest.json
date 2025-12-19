@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Baidu NaoTu Batch Export",
+  "version": "0.1.0",
+  "description": "为百度脑图网页版提供一键批量导出（基于官方脚本 + 修复依赖加载）",
+  "action": {
+    "default_title": "批量导出",
+    "default_popup": "popup.html"
+  },
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["https://naotu.baidu.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://naotu.baidu.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["official_export.b64"],
+      "matches": ["https://naotu.baidu.com/*"]
+    }
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

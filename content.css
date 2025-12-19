@@ -1,0 +1,68 @@
+#baidu-naotu-export-widget {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 260px;
+  z-index: 2147483647;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial,
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  overflow: hidden;
+}
+
+#baidu-naotu-export-widget .header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+#baidu-naotu-export-widget .close {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 16px;
+  color: rgba(0, 0, 0, 0.55);
+}
+
+#baidu-naotu-export-widget .body {
+  padding: 10px 12px 12px;
+}
+
+#baidu-naotu-export-widget .run {
+  width: 100%;
+  height: 34px;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  background: #1677ff;
+  color: #fff;
+  font-size: 13px;
+}
+
+#baidu-naotu-export-widget .run:disabled {
+  background: #a0c3ff;
+  cursor: not-allowed;
+}
+
+#baidu-naotu-export-widget .status {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(0, 0, 0, 0.75);
+  white-space: pre-wrap;
+}
+
+#baidu-naotu-export-widget .hint {
+  margin-top: 6px; 
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(0, 0, 0, 0.55);
+}
