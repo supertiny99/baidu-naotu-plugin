@@ -1,17 +1,18 @@
 const OFFICIAL_EXPORT_B64_RESOURCE_PATH = 'official_export.b64';
-const PROGRESS_EVENT_NAME = 'BAIDU_NAOTU_EXPORT_PROGRESS';
 
 /**
  * 注意：chrome.scripting.executeScript({ func }) 注入时不会携带外层作用域。
  * 所以依赖加载函数必须写在注入函数内部，且需要通过 args 传入需要执行的脚本内容。
  */
 async function injectedRun(source) {
+  const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
+
   /**
    * @param {{ stage: string, message: string }} payload
    */
   function emitProgress(payload) {
     try {
-      window.dispatchEvent(new CustomEvent(PROGRESS_EVENT_NAME, { detail: payload }));
+      window.dispatchEvent(new CustomEvent(progressEventName, { detail: payload }));
     } catch {
       // ignore
     }
@@ -61,6 +62,18 @@ async function injectedRun(source) {
     if (!window.saveAs) {
       emitProgress({ stage: 'LOAD_FILESAVER', message: '正在加载 FileSaver...' });
       await loadScript('https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js');
+    }
+
+    // 标记“下载已触发”：FileSaver 会通过 window.saveAs 触发浏览器下载。
+    // 这里 hook 一层，确保浮窗能在真正开始下载时更新状态。
+    if (typeof window.saveAs === 'function' && !window.saveAs.__naotuExportHooked) {
+      const originalSaveAs = window.saveAs;
+      const wrappedSaveAs = function (...args) {
+        emitProgress({ stage: 'DOWNLOAD', message: '已触发浏览器下载（下载完成请查看浏览器下载栏）' });
+        return originalSaveAs.apply(this, args);
+      };
+      wrappedSaveAs.__naotuExportHooked = true;
+      window.saveAs = wrappedSaveAs;
     }
 
     emitProgress({ stage: 'RUN', message: '依赖加载完成，开始执行导出脚本...' });
