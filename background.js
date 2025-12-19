@@ -1,10 +1,11 @@
 const OFFICIAL_EXPORT_B64_RESOURCE_PATH = 'official_export.b64';
 
 /**
- * 全量导出（KM 源文件）：递归目录树 + bos/open 获取内容 + JSZip 打包。
+ * 全量导出：递归目录树 + bos/open 获取内容 +（可选）home/export + JSZip 打包。
+ * 支持格式：km / md / xmind
  * 目标：完全不依赖远端 CDN。
  */
-async function injectedRunAllKmExport(options) {
+async function injectedRunAllExport(options) {
   const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
 
   /**
@@ -88,10 +89,61 @@ async function injectedRunAllKmExport(options) {
       .trim();
   }
 
+  function kmToMarkdown(kmObject) {
+    const lines = [];
+
+    /**
+     * @param {any} node
+     * @param {number} depth
+     */
+    const walk = (node, depth) => {
+      if (!node) {
+        return;
+      }
+      const text = node?.data?.text;
+      if (typeof text === 'string') {
+        const prefix = depth === 0 ? '# ' : `${'  '.repeat(depth - 1)}- `;
+        lines.push(`${prefix}${text}`);
+      }
+      const children = Array.isArray(node.children) ? node.children : [];
+      children.forEach((child) => walk(child, depth + 1));
+    };
+
+    walk(kmObject?.root, 0);
+    return lines.join('\n');
+  }
+
+  /**
+   * @param {string} path
+   * @param {string} ext
+   */
+  function replaceExt(path, ext) {
+    const base = String(path).replace(/\.[^./\\]+$/, '');
+    return `${base}.${ext}`;
+  }
+
+  /**
+   * @param {string} path
+   * @param {Record<string, string>} data
+   */
+  async function postBlob(path, data) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      credentials: 'include',
+      body: toFormBody(data),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return response.blob();
+  }
+
   try {
     const csrfToken = options?.csrfToken || getCsrfTokenFromDom();
     const jszipUrl = options?.jszipUrl;
     const fileSaverUrl = options?.fileSaverUrl;
+    const format = options?.format;
 
     if (!csrfToken) {
       throw new Error('未找到 csrf_token（请确保已登录且停留在 /home 页面）');
@@ -100,7 +152,11 @@ async function injectedRunAllKmExport(options) {
       throw new Error('缺少本地依赖脚本 URL');
     }
 
-    emitProgress({ stage: 'START', message: '开始全量导出（KM）...' });
+    if (!['km', 'md', 'xmind'].includes(format)) {
+      throw new Error(`不支持的格式：${String(format)}`);
+    }
+
+    emitProgress({ stage: 'START', message: `开始全量导出（格式：${format}）...` });
 
     if (!window.JSZip) {
       emitProgress({ stage: 'LOAD_JSZIP', message: '正在加载 JSZip（本地）...' });
@@ -160,14 +216,45 @@ async function injectedRunAllKmExport(options) {
         throw new Error(openRes?.msg || `打开脑图失败：${f.guid}`);
       }
 
-      zip.file(f.path, String(openRes.data.content));
+      const kmContentStr = String(openRes.data.content);
+
+      if (format === 'km') {
+        zip.file(replaceExt(f.path, 'km'), kmContentStr);
+        continue;
+      }
+
+      let kmObject;
+      try {
+        kmObject = JSON.parse(kmContentStr);
+      } catch {
+        kmObject = null;
+      }
+
+      if (format === 'md') {
+        const md = kmToMarkdown(kmObject);
+        zip.file(replaceExt(f.path, 'md'), md || `# ${safePathSegment(openRes.data.file_name)}`);
+        continue;
+      }
+
+      // xmind
+      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${files.length})：${f.path}` });
+      const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+      // eslint-disable-next-line no-await-in-loop
+      const blob = await postBlob('/home/export', {
+        filename: `${safePathSegment(openRes.data.file_name || openRes.data.file_guid)}.xmind`,
+        type: 'xmind',
+        data: xmindData,
+        download: '1',
+        csrf_token: csrfToken,
+      });
+      zip.file(replaceExt(f.path, 'xmind'), blob);
     }
 
     emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
     const zipBlob = await zip.generateAsync({ type: 'blob' });
     const now = new Date();
     const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    window.saveAs(zipBlob, `naotu-all-km-${stamp}.zip`);
+    window.saveAs(zipBlob, `naotu-all-${format}-${stamp}.zip`);
     emitProgress({ stage: 'DONE', message: '已触发下载（请查看浏览器下载栏）' });
   } catch (error) {
     console.error('[Baidu NaoTu All Export] failed:', error);
@@ -315,6 +402,7 @@ async function injectedRunSelected(payload) {
 
   try {
     const csrfToken = payload?.csrfToken || getCsrfTokenFromDom();
+    const fileItems = Array.isArray(payload?.fileItems) ? payload.fileItems : [];
     const fileGuids = Array.isArray(payload?.fileGuids) ? payload.fileGuids : [];
     const format = payload?.format;
     const jszipUrl = payload?.jszipUrl;
@@ -323,14 +411,22 @@ async function injectedRunSelected(payload) {
     if (!csrfToken) {
       throw new Error('缺少 csrfToken');
     }
-    if (!fileGuids.length) {
+    const normalizedItems = fileItems.length
+      ? fileItems
+          .map((it) => ({ guid: it?.guid, path: it?.path }))
+          .filter((it) => typeof it.guid === 'string' && typeof it.path === 'string' && it.guid && it.path)
+      : fileGuids
+          .map((guid) => ({ guid, path: `${guid}.km` }))
+          .filter((it) => typeof it.guid === 'string' && it.guid);
+
+    if (!normalizedItems.length) {
       throw new Error('未选择任何文件');
     }
     if (!['km', 'md', 'xmind'].includes(format)) {
       throw new Error(`不支持的格式：${String(format)}`);
     }
 
-    emitProgress({ stage: 'START_SELECTED', message: `开始导出选中项：${fileGuids.length} 个（${format}）` });
+    emitProgress({ stage: 'START_SELECTED', message: `开始导出选中项：${normalizedItems.length} 个（${format}）` });
 
     if (!jszipUrl || !fileSaverUrl) {
       throw new Error('缺少本地依赖脚本 URL');
@@ -347,11 +443,12 @@ async function injectedRunSelected(payload) {
 
     const zip = new window.JSZip();
 
-    for (let index = 0; index < fileGuids.length; index += 1) {
-      const fileGuid = fileGuids[index];
+    for (let index = 0; index < normalizedItems.length; index += 1) {
+      const item = normalizedItems[index];
+      const fileGuid = item.guid;
       emitProgress({
         stage: 'OPEN',
-        message: `正在读取文件内容 (${index + 1}/${fileGuids.length})...`,
+        message: `正在读取文件内容 (${index + 1}/${normalizedItems.length})...`,
       });
 
       // eslint-disable-next-line no-await-in-loop
@@ -363,8 +460,12 @@ async function injectedRunSelected(payload) {
       const fileNameBase = safeFileName(openRes.data.file_name || openRes.data.file_guid);
       const kmContentStr = String(openRes.data.content);
 
+      const basePath = String(item.path);
+      const withoutExt = basePath.replace(/\.[^./\\]+$/, '');
+      const outputPath = (ext) => `${withoutExt}.${ext}`;
+
       if (format === 'km') {
-        zip.file(`${fileNameBase}.km`, kmContentStr);
+        zip.file(outputPath('km'), kmContentStr);
         continue;
       }
 
@@ -377,12 +478,12 @@ async function injectedRunSelected(payload) {
 
       if (format === 'md') {
         const md = kmToMarkdown(kmObject);
-        zip.file(`${fileNameBase}.md`, md || `# ${fileNameBase}`);
+        zip.file(outputPath('md'), md || `# ${fileNameBase}`);
         continue;
       }
 
       // xmind
-      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${fileGuids.length})...` });
+      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${normalizedItems.length})...` });
       const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
       // eslint-disable-next-line no-await-in-loop
       const blob = await postBlob('/home/export', {
@@ -392,7 +493,7 @@ async function injectedRunSelected(payload) {
         download: '1',
         csrf_token: csrfToken,
       });
-      zip.file(`${fileNameBase}.xmind`, blob);
+      zip.file(outputPath('xmind'), blob);
     }
 
     emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
@@ -536,8 +637,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         });
       }
 
-      // 全量导出改为走 bos 接口 + 本地 vendor 依赖，不再执行官方 eval（它会拉 CDN）。
+      // 全量导出走 bos 接口 + 本地 vendor 依赖（不依赖 CDN）。
       const options = {
+        ...(message?.payload || {}),
         jszipUrl,
         fileSaverUrl,
       };
@@ -545,7 +647,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
-        func: injectedRunAllKmExport,
+        func: injectedRunAllExport,
         args: [options],
       });
     })

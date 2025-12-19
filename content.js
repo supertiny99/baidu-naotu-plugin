@@ -120,7 +120,7 @@ function ensureWidget() {
       </div>
       <div class="file-list" data-role="list"></div>
       <div class="row" style="margin-top: 10px;">
-        <button class="run" type="button">一键全量导出（原功能）</button>
+        <button class="run" type="button">一键全量导出</button>
       </div>
       <div class="hint">建议在 https://naotu.baidu.com/home 登录后尽量不要刷新页面。</div>
       <div class="status"></div>
@@ -141,6 +141,9 @@ function ensureWidget() {
   let startTimeMs = null;
   let lastStage = null;
   let lastMessage = '';
+
+  /** @type {Array<{ guid: string, name: string, path: string, fileType: string, depth: number }>} */
+  let currentNodes = [];
 
   const setStatus = (text) => {
     statusEl.textContent = text;
@@ -187,25 +190,40 @@ function ensureWidget() {
     setStatus(text);
   };
 
-  const getSelectedFileGuids = () => {
-    const inputs = listEl.querySelectorAll('input[type="checkbox"][data-guid]');
-    const guids = [];
+  const getSelectedFileItems = () => {
+    const inputs = listEl.querySelectorAll('input[type="checkbox"][data-kind="file"]');
+    /** @type {Array<{ guid: string, path: string }>} */
+    const items = [];
+
     inputs.forEach((input) => {
-      if (input.checked) {
-        guids.push(input.getAttribute('data-guid'));
+      if (!(input instanceof HTMLInputElement)) {
+        return;
       }
+      if (!input.checked) {
+        return;
+      }
+
+      const guid = input.getAttribute('data-guid');
+      const path = input.getAttribute('data-path');
+      if (!guid || !path) {
+        return;
+      }
+      items.push({ guid, path });
     });
-    return guids.filter(Boolean);
+
+    return items;
   };
 
   const renderList = (nodes) => {
+    currentNodes = Array.isArray(nodes) ? nodes : [];
     listEl.innerHTML = '';
     if (!nodes.length) {
       listEl.textContent = '暂无文件';
       return;
     }
 
-    for (const node of nodes) {
+    for (let idx = 0; idx < nodes.length; idx += 1) {
+      const node = nodes[idx];
       const itemEl = document.createElement('label');
       itemEl.className = 'file-item';
       itemEl.style.paddingLeft = `${Math.min(6 + node.depth * 12, 60)}px`;
@@ -213,7 +231,10 @@ function ensureWidget() {
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.setAttribute('data-guid', node.guid);
-      checkbox.disabled = node.fileType !== 'file';
+      checkbox.setAttribute('data-kind', node.fileType === 'directory' ? 'dir' : 'file');
+      checkbox.setAttribute('data-index', String(idx));
+      checkbox.setAttribute('data-path', node.path);
+      checkbox.disabled = false;
 
       const nameEl = document.createElement('span');
       nameEl.className = 'name';
@@ -229,6 +250,43 @@ function ensureWidget() {
       listEl.appendChild(itemEl);
     }
   };
+
+  listEl.addEventListener('change', (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    if (target.type !== 'checkbox') {
+      return;
+    }
+
+    const kind = target.getAttribute('data-kind');
+    if (kind !== 'dir') {
+      return;
+    }
+
+    const indexStr = target.getAttribute('data-index');
+    const index = Number(indexStr);
+    if (!Number.isFinite(index) || index < 0 || index >= currentNodes.length) {
+      return;
+    }
+
+    const dirDepth = currentNodes[index].depth;
+    const shouldCheck = target.checked;
+
+    // 选中/取消选中该目录下所有子“目录/文件”。
+    for (let i = index + 1; i < currentNodes.length; i += 1) {
+      const node = currentNodes[i];
+      if (node.depth <= dirDepth) {
+        break;
+      }
+
+      const input = listEl.querySelector(`input[type="checkbox"][data-index="${i}"]`);
+      if (input instanceof HTMLInputElement) {
+        input.checked = shouldCheck;
+      }
+    }
+  });
 
   closeButton.addEventListener('click', () => {
     root.style.display = 'none';
@@ -264,8 +322,8 @@ function ensureWidget() {
       return;
     }
 
-    const selected = getSelectedFileGuids();
-    if (!selected.length) {
+    const selectedItems = getSelectedFileItems();
+    if (!selectedItems.length) {
       setStatusOnly('请先勾选要下载的文件（文件夹不支持直接下载）。');
       return;
     }
@@ -273,7 +331,7 @@ function ensureWidget() {
     const format = formatSelect.value;
     setRunning(true);
     lastStage = 'RUN_SELECTED';
-    lastMessage = `准备下载选中项：${selected.length} 个（格式：${format}）`;
+    lastMessage = `准备下载选中项：${selectedItems.length} 个（格式：${format}）`;
     setStatus(lastMessage);
     startTicker();
 
@@ -281,7 +339,7 @@ function ensureWidget() {
       const response = await chrome.runtime.sendMessage({
         type: 'RUN_SELECTED_EXPORT',
         payload: {
-          fileGuids: selected,
+          fileItems: selectedItems,
           format,
           csrfToken,
         },
@@ -305,14 +363,29 @@ function ensureWidget() {
   });
 
   runButton.addEventListener('click', async () => {
+    const csrfToken = getCsrfToken();
+    if (!csrfToken) {
+      setStatusOnly('未找到 csrf_token：请确保已登录且停留在 /home 页面。');
+      return;
+    }
+
+    const format = formatSelect.value;
+
     setRunning(true);
     lastStage = 'TRIGGER';
-    lastMessage = '正在触发批量导出...';
+    lastMessage = `正在触发全量导出（格式：${format}）...`;
     setStatus(lastMessage);
     startTicker();
 
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'RUN_BATCH_EXPORT' });
+      const response = await chrome.runtime.sendMessage({
+        type: 'RUN_BATCH_EXPORT',
+        payload: {
+          format,
+          csrfToken,
+        },
+      });
+
       if (!response?.ok) {
         stopTicker();
         setRunning(false);
@@ -321,7 +394,7 @@ function ensureWidget() {
       }
 
       lastStage = 'TRIGGERED';
-      lastMessage = '已触发，请稍候（正在等待页面侧打包/下载）...';
+      lastMessage = '已触发全量导出，请稍候...';
       setStatus(lastMessage);
     } catch (error) {
       stopTicker();
