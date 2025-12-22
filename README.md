@@ -17,6 +17,7 @@
    git clone https://github.com/supertiny99/baidu-naotu-plugin.git
    cd baidu-naotu-plugin
    ```
+
 2. 打开 Chrome 扩展管理页 `chrome://extensions/`，打开右上角 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择本仓库根目录（`manifest.json` 所在目录）。
 4. 页面右上角固定扩展图标即可使用。
