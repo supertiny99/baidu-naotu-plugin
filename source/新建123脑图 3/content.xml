@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>新建123脑图</title>
+    <topic id="topic-1"><title>新建123脑图</title><image xlink:href="xap:attachments/image-1.png" width="78" height="78"/><children><topics type="attached"><topic id="topic-2"><title>试试主题</title><notes><plain><![CDATA[备注哈哈
+]]></plain></notes></topic></topics></children></topic>
+  </sheet>
+</xmap-content>

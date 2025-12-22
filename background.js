@@ -1,12 +1,393 @@
 const OFFICIAL_EXPORT_B64_RESOURCE_PATH = 'official_export.b64';
 
+const DEFAULT_THUMBNAIL_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP8/5+hHgAHggJ/Pj7KxQAAAABJRU5ErkJggg==';
+
+function base64ToUint8Array(base64) {
+  const cleaned = base64.replace(/\s+/g, '');
+  const binary = typeof atob === 'function' ? atob(cleaned) : Buffer.from(cleaned, 'base64').toString('binary');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+const DEFAULT_THUMBNAIL_BYTES = base64ToUint8Array(DEFAULT_THUMBNAIL_BASE64);
+
+function generateUuid() {
+  if (typeof crypto?.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function arrayBufferToHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const hex = [];
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex.push(bytes[i].toString(16).padStart(2, '0'));
+  }
+  return hex.join('');
+}
+
+async function sha256Hex(buffer) {
+  const subtle = typeof crypto?.subtle?.digest === 'function' ? crypto.subtle : null;
+  if (!subtle) {
+    return null;
+  }
+  const digest = await subtle.digest('SHA-256', buffer);
+  return arrayBufferToHex(digest);
+}
+
+/**
+ * 构建包含备注和图片的 XMind 压缩包（官方存储结构）
+ * @param {any} kmObject
+ * @param {{ title?: string }} [options]
+ * @returns {Promise<ArrayBuffer>}
+ */
+async function buildEnhancedXmindZip(kmObject, options = {}) {
+  if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+    throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+  }
+  if (!window.JSZip) {
+    throw new Error('JSZip 未加载，无法生成 XMind 文件');
+  }
+
+  const localBase64ToUint8Array =
+    typeof base64ToUint8Array === 'function'
+      ? base64ToUint8Array
+      : (base64) => {
+          const cleaned = String(base64).replace(/\s+/g, '');
+          const binary =
+            typeof atob === 'function' ? atob(cleaned) : Buffer.from(cleaned, 'base64').toString('binary');
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          return bytes;
+        };
+
+  const localGenerateUuid =
+    typeof generateUuid === 'function'
+      ? generateUuid
+      : () =>
+          'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+            const r = (Math.random() * 16) | 0;
+            const v = c === 'x' ? r : (r & 0x3) | 0x8;
+            return v.toString(16);
+          });
+
+  const localArrayBufferToHex =
+    typeof arrayBufferToHex === 'function'
+      ? arrayBufferToHex
+      : (buffer) => {
+          const bytes = new Uint8Array(buffer);
+          const hex = [];
+          for (let i = 0; i < bytes.length; i += 1) {
+            hex.push(bytes[i].toString(16).padStart(2, '0'));
+          }
+          return hex.join('');
+        };
+
+  const localSha256Hex =
+    typeof sha256Hex === 'function'
+      ? sha256Hex
+      : async (buffer) => {
+          const subtle = typeof crypto?.subtle?.digest === 'function' ? crypto.subtle : null;
+          if (!subtle) {
+            return null;
+          }
+          const digest = await subtle.digest('SHA-256', buffer);
+          return localArrayBufferToHex(digest);
+        };
+
+  const localThumbnailBytes =
+    typeof DEFAULT_THUMBNAIL_BYTES !== 'undefined' && DEFAULT_THUMBNAIL_BYTES instanceof Uint8Array
+      ? DEFAULT_THUMBNAIL_BYTES
+      : localBase64ToUint8Array(
+          typeof DEFAULT_THUMBNAIL_BASE64 === 'string'
+            ? DEFAULT_THUMBNAIL_BASE64
+            : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP8/5+hHgAHggJ/Pj7KxQAAAABJRU5ErkJggg==',
+        );
+
+  const escapeXml = (value) =>
+    String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
+  const toCdata = (value) =>
+    value === undefined || value === null || value === ''
+      ? ''
+      : String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+
+  const guessExtension = (url) => {
+    let pathname = '';
+    try {
+      const parsed = new URL(url, window.location.href);
+      pathname = parsed.pathname || '';
+    } catch {
+      pathname = url || '';
+    }
+    const name = pathname.split('/').pop() || '';
+    const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+    return match ? match[1].toLowerCase() : 'png';
+  };
+
+  const guessMimeType = (ext) => {
+    const map = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      bmp: 'image/bmp',
+      svg: 'image/svg+xml',
+      webp: 'image/webp',
+    };
+    return map[ext] || 'application/octet-stream';
+  };
+
+  let topicCounter = 1;
+  const attachments = [];
+
+  const prepareNode = (node) => {
+    if (!node || typeof node !== 'object') {
+      return null;
+    }
+    const data = node.data || {};
+    const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+    const prepared = {
+      id: `topic-${topicCounter}`,
+      title: text || `未命名节点-${topicCounter}`,
+      note: typeof data.note === 'string' ? data.note : '',
+      image: null,
+      children: [],
+    };
+    topicCounter += 1;
+
+    if (typeof data.image === 'string' && data.image.trim()) {
+      const extension = guessExtension(data.image);
+      attachments.push({
+        url: data.image.trim(),
+        extension,
+        mime: guessMimeType(extension),
+        width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+        height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        node: prepared,
+      });
+    }
+
+    const children = Array.isArray(node.children) ? node.children : [];
+    prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+    return prepared;
+  };
+
+  const preparedRoot = prepareNode(kmObject.root);
+  if (!preparedRoot) {
+    throw new Error('脑图节点为空，无法导出 XMind');
+  }
+
+  const xmindZip = new window.JSZip();
+  const resourcesFolder = xmindZip.folder('resources');
+  const manifestJsonEntries = {
+    'content.json': {},
+    'metadata.json': {},
+    'manifest.json': {},
+    'content.xml': {},
+    'meta.xml': {},
+    'META-INF/manifest.xml': {},
+    'Thumbnails/thumbnail.png': {},
+  };
+
+  if (attachments.length && !resourcesFolder) {
+    throw new Error('资源目录创建失败');
+  }
+
+  for (const attachment of attachments) {
+    if (!resourcesFolder) {
+      break;
+    }
+    try {
+      const response = await fetch(attachment.url);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const buffer = await response.arrayBuffer();
+      let hash = null;
+      try {
+        hash = await localSha256Hex(buffer);
+      } catch {
+        hash = null;
+      }
+      const baseName = hash || `res-${localGenerateUuid().replace(/-/g, '')}`;
+      const fileName = `${baseName}.${attachment.extension}`;
+      resourcesFolder.file(fileName, buffer);
+      manifestJsonEntries[`resources/${fileName}`] = {};
+      attachment.node.image = {
+        path: `resources/${fileName}`,
+        width: attachment.width,
+        height: attachment.height,
+      };
+    } catch (error) {
+      attachment.node.image = null;
+      const fallback = `图片下载失败：${attachment.url}`;
+      attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+    }
+  }
+
+  const renderTopic = (node) => {
+    if (!node) {
+      return '';
+    }
+    let xml = `<topic id="${node.id}">`;
+    xml += `<title>${escapeXml(node.title)}</title>`;
+    if (node.note) {
+      xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+    }
+    if (node.image?.path) {
+      const attrs = [];
+      if (Number.isFinite(node.image.width) && node.image.width > 0) {
+        attrs.push(`width="${Math.round(node.image.width)}"`);
+      }
+      if (Number.isFinite(node.image.height) && node.image.height > 0) {
+        attrs.push(`height="${Math.round(node.image.height)}"`);
+      }
+      const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+      xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+    }
+    if (node.children.length) {
+      xml += '<children><topics type="attached">';
+      node.children.forEach((child) => {
+        xml += renderTopic(child);
+      });
+      xml += '</topics></children>';
+    }
+    xml += '</topic>';
+    return xml;
+  };
+
+  const buildJsonTopic = (node) => {
+    if (!node) {
+      return null;
+    }
+    const json = {
+      id: node.id,
+      class: 'topic',
+      title: node.title,
+    };
+    if (node.note) {
+      json.notes = { plain: { content: node.note } };
+    }
+    if (node.image?.path) {
+      json.image = {
+        src: `xap:${node.image.path}`,
+      };
+      if (Number.isFinite(node.image.width)) {
+        json.image.width = node.image.width;
+      }
+      if (Number.isFinite(node.image.height)) {
+        json.image.height = node.image.height;
+      }
+    }
+    if (node.children.length) {
+      json.children = {
+        attached: node.children.map((child) => buildJsonTopic(child)).filter(Boolean),
+      };
+    }
+    return json;
+  };
+
+  const sheetTitle = options?.title ? String(options.title).trim() : '';
+  const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+  const sheetId = localGenerateUuid();
+  const revisionId = localGenerateUuid();
+
+  const contentJsonPayload = [
+    {
+      id: sheetId,
+      revisionId,
+      class: 'sheet',
+      rootTopic: buildJsonTopic(preparedRoot),
+      title: safeSheetTitle,
+      theme: {},
+    },
+  ];
+
+  const metadataJsonPayload = {
+    dataStructureVersion: '2',
+    creator: {
+      name: 'Baidu NaoTu Exporter',
+      version: '1.0.0',
+    },
+    layoutEngineVersion: '4',
+  };
+
+  const manifestJsonPayload = {
+    'file-entries': manifestJsonEntries,
+  };
+
+  const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+  const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+  const manifestEntries = [
+    '<file-entry full-path="content.xml" media-type="text/xml"/>',
+    '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+    '<file-entry full-path="META-INF/manifest.xml" media-type="text/xml"/>',
+  ];
+  Object.keys(manifestJsonEntries)
+    .filter((entry) => entry.startsWith('resources/'))
+    .forEach((entry) => {
+      manifestEntries.push(`<file-entry full-path="${entry}" media-type="application/octet-stream"/>`);
+    });
+  manifestEntries.push('<file-entry full-path="Thumbnails/thumbnail.png" media-type="image/png"/>');
+
+  const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+  xmindZip.file('content.xml', contentXml);
+  xmindZip.file('meta.xml', metaXml);
+  xmindZip.file('content.json', `${JSON.stringify(contentJsonPayload)}`);
+  xmindZip.file('metadata.json', JSON.stringify(metadataJsonPayload));
+  xmindZip.file('manifest.json', JSON.stringify(manifestJsonPayload));
+  const manifestFolder = xmindZip.folder('META-INF');
+  manifestFolder.file('manifest.xml', manifestXml);
+  const thumbnailsFolder = xmindZip.folder('Thumbnails');
+  thumbnailsFolder.file('thumbnail.png', localThumbnailBytes);
+
+  return xmindZip.generateAsync({ type: 'arraybuffer' });
+}
+
 /**
  * 全量导出：递归目录树 + bos/open 获取内容 +（可选）home/export + JSZip 打包。
- * 支持格式：km / md / xmind
+ * 支持格式：km / md / xmind / xmind_plus / pdf
  * 目标：完全不依赖远端 CDN。
  */
-async function injectedRunAllExport(options) {
+async function injectedRunAllExport(options, enhancedBuilderSource) {
   const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
+  const enhancedBuilder =
+    typeof enhancedBuilderSource === 'string' ? eval(`(${enhancedBuilderSource})`) : null;
 
   /**
    * 在页面侧尽量从 DOM 中获取 csrf_token（兼容未显式传入 token 的场景）
@@ -17,6 +398,205 @@ async function injectedRunAllExport(options) {
     if (input && typeof input.value === 'string' && input.value.trim()) {
       return input.value.trim();
     }
+
+  /**
+   * 构建包含备注和图片的 XMind 压缩包
+   * @param {any} kmObject
+   * @param {{ title?: string }} [options]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function buildEnhancedXmindZip(kmObject, options = {}) {
+    if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+      throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+    }
+    if (!window.JSZip) {
+      throw new Error('JSZip 未加载，无法生成 XMind 文件');
+    }
+
+    const escapeXml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const toCdata = (value) => {
+      if (value === undefined || value === null || value === '') {
+        return '';
+      }
+      return String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+    };
+
+    const guessExtension = (url) => {
+      let pathname = '';
+      try {
+        const parsed = new URL(url, window.location.href);
+        pathname = parsed.pathname || '';
+      } catch {
+        pathname = url || '';
+      }
+      const name = pathname.split('/').pop() || '';
+      const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+      return match ? match[1].toLowerCase() : 'png';
+    };
+
+    const guessMimeType = (ext) => {
+      const map = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        webp: 'image/webp',
+      };
+      return map[ext] || 'application/octet-stream';
+    };
+
+    let topicCounter = 1;
+    let attachmentCounter = 1;
+    const attachments = [];
+
+    const prepareNode = (node) => {
+      if (!node || typeof node !== 'object') {
+        return null;
+      }
+      const data = node.data || {};
+      const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+      const prepared = {
+        id: `topic-${topicCounter}`,
+        title: text || `未命名节点-${topicCounter}`,
+        note: typeof data.note === 'string' ? data.note : '',
+        image: null,
+        children: [],
+      };
+      topicCounter += 1;
+
+      if (typeof data.image === 'string' && data.image.trim()) {
+        const extension = guessExtension(data.image);
+        const fileName = `image-${attachmentCounter}.${extension}`;
+        attachmentCounter += 1;
+        prepared.image = {
+          path: `attachments/${fileName}`,
+          width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+          height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        };
+        attachments.push({
+          name: fileName,
+          url: data.image.trim(),
+          mime: guessMimeType(extension),
+          node: prepared,
+          downloaded: false,
+        });
+      }
+
+      const children = Array.isArray(node.children) ? node.children : [];
+      prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+      return prepared;
+    };
+
+    const preparedRoot = prepareNode(kmObject.root);
+    if (!preparedRoot) {
+      throw new Error('脑图节点为空，无法导出 XMind');
+    }
+
+    const xmindZip = new window.JSZip();
+    const attachmentsFolder = attachments.length ? xmindZip.folder('attachments') : null;
+
+    for (const attachment of attachments) {
+      if (!attachmentsFolder) {
+        break;
+      }
+      try {
+        const response = await fetch(attachment.url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buffer = await response.arrayBuffer();
+        attachmentsFolder.file(attachment.name, buffer);
+        attachment.downloaded = true;
+      } catch (error) {
+        attachment.node.image = null;
+        const fallback = `图片下载失败：${attachment.url}`;
+        attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+      }
+    }
+
+    const renderTopic = (node) => {
+      if (!node) {
+        return '';
+      }
+      let xml = `<topic id="${node.id}">`;
+      xml += `<title>${escapeXml(node.title)}</title>`;
+      if (node.note) {
+        xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+      }
+      if (node.image) {
+        const attrs = [];
+        if (Number.isFinite(node.image.width) && node.image.width > 0) {
+          attrs.push(`width="${Math.round(node.image.width)}"`);
+        }
+        if (Number.isFinite(node.image.height) && node.image.height > 0) {
+          attrs.push(`height="${Math.round(node.image.height)}"`);
+        }
+        const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+        xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+      }
+      if (node.children.length) {
+        xml += '<children><topics type="attached">';
+        node.children.forEach((child) => {
+          xml += renderTopic(child);
+        });
+        xml += '</topics></children>';
+      }
+      xml += '</topic>';
+      return xml;
+    };
+
+    const sheetTitle = options?.title ? String(options.title).trim() : '';
+    const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+
+    const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+    const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+    const manifestEntries = [
+      '<file-entry full-path="content.xml" media-type="text/xml"/>',
+      '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+      '<file-entry full-path="manifest.xml" media-type="text/xml"/>',
+    ];
+    attachments.forEach((attachment) => {
+      if (attachment.downloaded) {
+        manifestEntries.push(
+          `<file-entry full-path="attachments/${attachment.name}" media-type="${attachment.mime}"/>`,
+        );
+      }
+    });
+
+    const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+    xmindZip.file('content.xml', contentXml);
+    xmindZip.file('meta.xml', metaXml);
+    xmindZip.file('manifest.xml', manifestXml);
+
+    return xmindZip.generateAsync({ type: 'arraybuffer' });
+  }
 
     const other = document.querySelector('input[name="csrf_token"]');
     if (other && typeof other.value === 'string' && other.value.trim()) {
@@ -114,6 +694,597 @@ async function injectedRunAllExport(options) {
   }
 
   /**
+   * 构建包含备注和图片的 XMind 压缩包
+   * @param {any} kmObject
+   * @param {{ title?: string }} [options]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function buildEnhancedXmindZip(kmObject, options = {}) {
+    if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+      throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+    }
+    if (!window.JSZip) {
+      throw new Error('JSZip 未加载，无法生成 XMind 文件');
+    }
+
+    const escapeXml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const toCdata = (value) =>
+      value === undefined || value === null || value === ''
+        ? ''
+        : String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+
+    const guessExtension = (url) => {
+      let pathname = '';
+      try {
+        const parsed = new URL(url, window.location.href);
+        pathname = parsed.pathname || '';
+      } catch {
+        pathname = url || '';
+      }
+      const name = pathname.split('/').pop() || '';
+      const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+      return match ? match[1].toLowerCase() : 'png';
+    };
+
+    const guessMimeType = (ext) => {
+      const map = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        webp: 'image/webp',
+      };
+      return map[ext] || 'application/octet-stream';
+    };
+
+    let topicCounter = 1;
+    let attachmentCounter = 1;
+    const attachments = [];
+
+    const prepareNode = (node) => {
+      if (!node || typeof node !== 'object') {
+        return null;
+      }
+      const data = node.data || {};
+      const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+      const prepared = {
+        id: `topic-${topicCounter}`,
+        title: text || `未命名节点-${topicCounter}`,
+        note: typeof data.note === 'string' ? data.note : '',
+        image: null,
+        children: [],
+      };
+      topicCounter += 1;
+
+      if (typeof data.image === 'string' && data.image.trim()) {
+        const extension = guessExtension(data.image);
+        const fileName = `image-${attachmentCounter}.${extension}`;
+        attachmentCounter += 1;
+        prepared.image = {
+          path: `attachments/${fileName}`,
+          width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+          height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        };
+        attachments.push({
+          name: fileName,
+          url: data.image.trim(),
+          mime: guessMimeType(extension),
+          node: prepared,
+          downloaded: false,
+        });
+      }
+
+      const children = Array.isArray(node.children) ? node.children : [];
+      prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+      return prepared;
+    };
+
+    const preparedRoot = prepareNode(kmObject.root);
+    if (!preparedRoot) {
+      throw new Error('脑图节点为空，无法导出 XMind');
+    }
+
+    const xmindZip = new window.JSZip();
+    const attachmentsFolder = attachments.length ? xmindZip.folder('attachments') : null;
+
+    for (const attachment of attachments) {
+      if (!attachmentsFolder) {
+        break;
+      }
+      try {
+        const response = await fetch(attachment.url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buffer = await response.arrayBuffer();
+        attachmentsFolder.file(attachment.name, buffer);
+        attachment.downloaded = true;
+      } catch (error) {
+        attachment.node.image = null;
+        const fallback = `图片下载失败：${attachment.url}`;
+        attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+      }
+    }
+
+    const renderTopic = (node) => {
+      if (!node) {
+        return '';
+      }
+      let xml = `<topic id="${node.id}">`;
+      xml += `<title>${escapeXml(node.title)}</title>`;
+      if (node.note) {
+        xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+      }
+      if (node.image) {
+        const attrs = [];
+        if (Number.isFinite(node.image.width) && node.image.width > 0) {
+          attrs.push(`width="${Math.round(node.image.width)}"`);
+        }
+        if (Number.isFinite(node.image.height) && node.image.height > 0) {
+          attrs.push(`height="${Math.round(node.image.height)}"`);
+        }
+        const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+        xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+      }
+      if (node.children.length) {
+        xml += '<children><topics type="attached">';
+        node.children.forEach((child) => {
+          xml += renderTopic(child);
+        });
+        xml += '</topics></children>';
+      }
+      xml += '</topic>';
+      return xml;
+    };
+
+    const sheetTitle = options?.title ? String(options.title).trim() : '';
+    const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+
+    const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+    const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+    const manifestEntries = [
+      '<file-entry full-path="content.xml" media-type="text/xml"/>',
+      '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+      '<file-entry full-path="manifest.xml" media-type="text/xml"/>',
+    ];
+    attachments.forEach((attachment) => {
+      if (attachment.downloaded) {
+        manifestEntries.push(
+          `<file-entry full-path="attachments/${attachment.name}" media-type="${attachment.mime}"/>`,
+        );
+      }
+    });
+
+    const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+    xmindZip.file('content.xml', contentXml);
+    xmindZip.file('meta.xml', metaXml);
+    xmindZip.file('manifest.xml', manifestXml);
+
+    return xmindZip.generateAsync({ type: 'arraybuffer' });
+  }
+
+  /**
+   * 构建包含备注和图片的 XMind 压缩包
+   * @param {any} kmObject
+   * @param {{ title?: string }} [options]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function buildEnhancedXmindZip(kmObject, options = {}) {
+    if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+      throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+    }
+    if (!window.JSZip) {
+      throw new Error('JSZip 未加载，无法生成 XMind 文件');
+    }
+
+    const escapeXml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const toCdata = (value) =>
+      value === undefined || value === null || value === ''
+        ? ''
+        : String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+
+    const guessExtension = (url) => {
+      let pathname = '';
+      try {
+        const parsed = new URL(url, window.location.href);
+        pathname = parsed.pathname || '';
+      } catch {
+        pathname = url || '';
+      }
+      const name = pathname.split('/').pop() || '';
+      const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+      return match ? match[1].toLowerCase() : 'png';
+    };
+
+    const guessMimeType = (ext) => {
+      const map = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        webp: 'image/webp',
+      };
+      return map[ext] || 'application/octet-stream';
+    };
+
+    let topicCounter = 1;
+    let attachmentCounter = 1;
+    const attachments = [];
+
+    const prepareNode = (node) => {
+      if (!node || typeof node !== 'object') {
+        return null;
+      }
+      const data = node.data || {};
+      const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+      const prepared = {
+        id: `topic-${topicCounter}`,
+        title: text || `未命名节点-${topicCounter}`,
+        note: typeof data.note === 'string' ? data.note : '',
+        image: null,
+        children: [],
+      };
+      topicCounter += 1;
+
+      if (typeof data.image === 'string' && data.image.trim()) {
+        const extension = guessExtension(data.image);
+        const fileName = `image-${attachmentCounter}.${extension}`;
+        attachmentCounter += 1;
+        prepared.image = {
+          path: `attachments/${fileName}`,
+          width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+          height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        };
+        attachments.push({
+          name: fileName,
+          url: data.image.trim(),
+          mime: guessMimeType(extension),
+          node: prepared,
+          downloaded: false,
+        });
+      }
+
+      const children = Array.isArray(node.children) ? node.children : [];
+      prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+      return prepared;
+    };
+
+    const preparedRoot = prepareNode(kmObject.root);
+    if (!preparedRoot) {
+      throw new Error('脑图节点为空，无法导出 XMind');
+    }
+
+    const xmindZip = new window.JSZip();
+    const attachmentsFolder = attachments.length ? xmindZip.folder('attachments') : null;
+
+    for (const attachment of attachments) {
+      if (!attachmentsFolder) {
+        break;
+      }
+      try {
+        const response = await fetch(attachment.url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buffer = await response.arrayBuffer();
+        attachmentsFolder.file(attachment.name, buffer);
+        attachment.downloaded = true;
+      } catch (error) {
+        attachment.node.image = null;
+        const fallback = `图片下载失败：${attachment.url}`;
+        attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+      }
+    }
+
+    const renderTopic = (node) => {
+      if (!node) {
+        return '';
+      }
+      let xml = `<topic id="${node.id}">`;
+      xml += `<title>${escapeXml(node.title)}</title>`;
+      if (node.note) {
+        xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+      }
+      if (node.image) {
+        const attrs = [];
+        if (Number.isFinite(node.image.width) && node.image.width > 0) {
+          attrs.push(`width="${Math.round(node.image.width)}"`);
+        }
+        if (Number.isFinite(node.image.height) && node.image.height > 0) {
+          attrs.push(`height="${Math.round(node.image.height)}"`);
+        }
+        const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+        xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+      }
+      if (node.children.length) {
+        xml += '<children><topics type="attached">';
+        node.children.forEach((child) => {
+          xml += renderTopic(child);
+        });
+        xml += '</topics></children>';
+      }
+      xml += '</topic>';
+      return xml;
+    };
+
+    const sheetTitle = options?.title ? String(options.title).trim() : '';
+    const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+
+    const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+    const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+    const manifestEntries = [
+      '<file-entry full-path="content.xml" media-type="text/xml"/>',
+      '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+      '<file-entry full-path="manifest.xml" media-type="text/xml"/>',
+    ];
+    attachments.forEach((attachment) => {
+      if (attachment.downloaded) {
+        manifestEntries.push(
+          `<file-entry full-path="attachments/${attachment.name}" media-type="${attachment.mime}"/>`,
+        );
+      }
+    });
+
+    const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+    xmindZip.file('content.xml', contentXml);
+    xmindZip.file('meta.xml', metaXml);
+    xmindZip.file('manifest.xml', manifestXml);
+
+    return xmindZip.generateAsync({ type: 'arraybuffer' });
+  }
+
+  /**
+   * 构建包含备注和图片的 XMind 压缩包
+   * @param {any} kmObject
+   * @param {{ title?: string }} [options]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function buildEnhancedXmindZip(kmObject, options = {}) {
+    if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+      throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+    }
+    if (!window.JSZip) {
+      throw new Error('JSZip 未加载，无法生成 XMind 文件');
+    }
+
+    const escapeXml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const toCdata = (value) =>
+      value === undefined || value === null || value === ''
+        ? ''
+        : String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+
+    const guessExtension = (url) => {
+      let pathname = '';
+      try {
+        const parsed = new URL(url, window.location.href);
+        pathname = parsed.pathname || '';
+      } catch {
+        pathname = url || '';
+      }
+      const name = pathname.split('/').pop() || '';
+      const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+      return match ? match[1].toLowerCase() : 'png';
+    };
+
+    const guessMimeType = (ext) => {
+      const map = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        webp: 'image/webp',
+      };
+      return map[ext] || 'application/octet-stream';
+    };
+
+    let topicCounter = 1;
+    let attachmentCounter = 1;
+    const attachments = [];
+
+    const prepareNode = (node) => {
+      if (!node || typeof node !== 'object') {
+        return null;
+      }
+      const data = node.data || {};
+      const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+      const prepared = {
+        id: `topic-${topicCounter}`,
+        title: text || `未命名节点-${topicCounter}`,
+        note: typeof data.note === 'string' ? data.note : '',
+        image: null,
+        children: [],
+      };
+      topicCounter += 1;
+
+      if (typeof data.image === 'string' && data.image.trim()) {
+        const extension = guessExtension(data.image);
+        const fileName = `image-${attachmentCounter}.${extension}`;
+        attachmentCounter += 1;
+        prepared.image = {
+          path: `attachments/${fileName}`,
+          width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+          height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        };
+        attachments.push({
+          name: fileName,
+          url: data.image.trim(),
+          mime: guessMimeType(extension),
+          node: prepared,
+          downloaded: false,
+        });
+      }
+
+      const children = Array.isArray(node.children) ? node.children : [];
+      prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+      return prepared;
+    };
+
+    const preparedRoot = prepareNode(kmObject.root);
+    if (!preparedRoot) {
+      throw new Error('脑图节点为空，无法导出 XMind');
+    }
+
+    const xmindZip = new window.JSZip();
+    const attachmentsFolder = attachments.length ? xmindZip.folder('attachments') : null;
+
+    for (const attachment of attachments) {
+      if (!attachmentsFolder) {
+        break;
+      }
+      try {
+        const response = await fetch(attachment.url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buffer = await response.arrayBuffer();
+        attachmentsFolder.file(attachment.name, buffer);
+        attachment.downloaded = true;
+      } catch (error) {
+        attachment.node.image = null;
+        const fallback = `图片下载失败：${attachment.url}`;
+        attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+      }
+    }
+
+    const renderTopic = (node) => {
+      if (!node) {
+        return '';
+      }
+      let xml = `<topic id="${node.id}">`;
+      xml += `<title>${escapeXml(node.title)}</title>`;
+      if (node.note) {
+        xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+      }
+      if (node.image) {
+        const attrs = [];
+        if (Number.isFinite(node.image.width) && node.image.width > 0) {
+          attrs.push(`width="${Math.round(node.image.width)}"`);
+        }
+        if (Number.isFinite(node.image.height) && node.image.height > 0) {
+          attrs.push(`height="${Math.round(node.image.height)}"`);
+        }
+        const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+        xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+      }
+      if (node.children.length) {
+        xml += '<children><topics type="attached">';
+        node.children.forEach((child) => {
+          xml += renderTopic(child);
+        });
+        xml += '</topics></children>';
+      }
+      xml += '</topic>';
+      return xml;
+    };
+
+    const sheetTitle = options?.title ? String(options.title).trim() : '';
+    const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+
+    const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+    const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+    const manifestEntries = [
+      '<file-entry full-path="content.xml" media-type="text/xml"/>',
+      '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+      '<file-entry full-path="manifest.xml" media-type="text/xml"/>',
+    ];
+    attachments.forEach((attachment) => {
+      if (attachment.downloaded) {
+        manifestEntries.push(
+          `<file-entry full-path="attachments/${attachment.name}" media-type="${attachment.mime}"/>`,
+        );
+      }
+    });
+
+    const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+    xmindZip.file('content.xml', contentXml);
+    xmindZip.file('meta.xml', metaXml);
+    xmindZip.file('manifest.xml', manifestXml);
+
+    return xmindZip.generateAsync({ type: 'arraybuffer' });
+  }
+
+  /**
    * @param {string} path
    * @param {string} ext
    */
@@ -139,6 +1310,205 @@ async function injectedRunAllExport(options) {
     return response.blob();
   }
 
+  /**
+   * 构建包含备注和图片的 XMind 压缩包
+   * @param {any} kmObject
+   * @param {{ title?: string }} [options]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function buildEnhancedXmindZip(kmObject, options = {}) {
+    if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
+      throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+    }
+    if (!window.JSZip) {
+      throw new Error('JSZip 未加载，无法生成 XMind 文件');
+    }
+
+    const escapeXml = (value) =>
+      String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const toCdata = (value) => {
+      if (value === undefined || value === null || value === '') {
+        return '';
+      }
+      return String(value).replace(/]]>/g, ']]]]><![CDATA[>');
+    };
+
+    const guessExtension = (url) => {
+      let pathname = '';
+      try {
+        const parsed = new URL(url, window.location.href);
+        pathname = parsed.pathname || '';
+      } catch {
+        pathname = url || '';
+      }
+      const name = pathname.split('/').pop() || '';
+      const match = name.match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+      return match ? match[1].toLowerCase() : 'png';
+    };
+
+    const guessMimeType = (ext) => {
+      const map = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        webp: 'image/webp',
+      };
+      return map[ext] || 'application/octet-stream';
+    };
+
+    let topicCounter = 1;
+    let attachmentCounter = 1;
+    const attachments = [];
+
+    const prepareNode = (node) => {
+      if (!node || typeof node !== 'object') {
+        return null;
+      }
+      const data = node.data || {};
+      const text = typeof data.text === 'string' && data.text.trim() ? data.text.trim() : '';
+      const prepared = {
+        id: `topic-${topicCounter}`,
+        title: text || `未命名节点-${topicCounter}`,
+        note: typeof data.note === 'string' ? data.note : '',
+        image: null,
+        children: [],
+      };
+      topicCounter += 1;
+
+      if (typeof data.image === 'string' && data.image.trim()) {
+        const extension = guessExtension(data.image);
+        const fileName = `image-${attachmentCounter}.${extension}`;
+        attachmentCounter += 1;
+        prepared.image = {
+          path: `attachments/${fileName}`,
+          width: Number.isFinite(data?.imageSize?.width) ? Math.round(Number(data.imageSize.width)) : undefined,
+          height: Number.isFinite(data?.imageSize?.height) ? Math.round(Number(data.imageSize.height)) : undefined,
+        };
+        attachments.push({
+          name: fileName,
+          url: data.image.trim(),
+          mime: guessMimeType(extension),
+          node: prepared,
+          downloaded: false,
+        });
+      }
+
+      const children = Array.isArray(node.children) ? node.children : [];
+      prepared.children = children.map((child) => prepareNode(child)).filter(Boolean);
+      return prepared;
+    };
+
+    const preparedRoot = prepareNode(kmObject.root);
+    if (!preparedRoot) {
+      throw new Error('脑图节点为空，无法导出 XMind');
+    }
+
+    const xmindZip = new window.JSZip();
+    const attachmentsFolder = attachments.length ? xmindZip.folder('attachments') : null;
+
+    for (const attachment of attachments) {
+      if (!attachmentsFolder) {
+        break;
+      }
+      try {
+        const response = await fetch(attachment.url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buffer = await response.arrayBuffer();
+        attachmentsFolder.file(attachment.name, buffer);
+        attachment.downloaded = true;
+      } catch (error) {
+        attachment.node.image = null;
+        const fallback = `图片下载失败：${attachment.url}`;
+        attachment.node.note = attachment.node.note ? `${attachment.node.note}\n\n${fallback}` : fallback;
+      }
+    }
+
+    const renderTopic = (node) => {
+      if (!node) {
+        return '';
+      }
+      let xml = `<topic id="${node.id}">`;
+      xml += `<title>${escapeXml(node.title)}</title>`;
+      if (node.note) {
+        xml += `<notes><plain><![CDATA[${toCdata(node.note)}]]></plain></notes>`;
+      }
+      if (node.image) {
+        const attrs = [];
+        if (Number.isFinite(node.image.width) && node.image.width > 0) {
+          attrs.push(`width="${Math.round(node.image.width)}"`);
+        }
+        if (Number.isFinite(node.image.height) && node.image.height > 0) {
+          attrs.push(`height="${Math.round(node.image.height)}"`);
+        }
+        const attrStr = attrs.length ? ` ${attrs.join(' ')}` : '';
+        xml += `<image xlink:href="xap:${node.image.path}"${attrStr}/>`;
+      }
+      if (node.children.length) {
+        xml += '<children><topics type="attached">';
+        node.children.forEach((child) => {
+          xml += renderTopic(child);
+        });
+        xml += '</topics></children>';
+      }
+      xml += '</topic>';
+      return xml;
+    };
+
+    const sheetTitle = options?.title ? String(options.title).trim() : '';
+    const safeSheetTitle = sheetTitle || preparedRoot.title || 'Mindmap';
+
+    const contentXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xap="http://www.xmind.net/xmap/1.0/attachments" version="2.0">
+  <sheet id="sheet-1">
+    <title>${escapeXml(safeSheetTitle)}</title>
+    ${renderTopic(preparedRoot)}
+  </sheet>
+</xmap-content>`;
+
+    const metaXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<meta xmlns="urn:xmind:xmap:xmlns:meta:2.0">
+  <Creator>
+    <name>Baidu NaoTu Exporter</name>
+    <version>1.0</version>
+  </Creator>
+</meta>`;
+
+    const manifestEntries = [
+      '<file-entry full-path="content.xml" media-type="text/xml"/>',
+      '<file-entry full-path="meta.xml" media-type="text/xml"/>',
+      '<file-entry full-path="manifest.xml" media-type="text/xml"/>',
+    ];
+    attachments.forEach((attachment) => {
+      if (attachment.downloaded) {
+        manifestEntries.push(
+          `<file-entry full-path="attachments/${attachment.name}" media-type="${attachment.mime}"/>`,
+        );
+      }
+    });
+
+    const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<manifest xmlns="urn:xmind:xmap:xmlns:manifest:1.0">
+  ${manifestEntries.join('\n  ')}
+</manifest>`;
+
+    xmindZip.file('content.xml', contentXml);
+    xmindZip.file('meta.xml', metaXml);
+    xmindZip.file('manifest.xml', manifestXml);
+
+    return xmindZip.generateAsync({ type: 'arraybuffer' });
+  }
+
   try {
     const csrfToken = options?.csrfToken || getCsrfTokenFromDom();
     const jszipUrl = options?.jszipUrl;
@@ -152,7 +1522,7 @@ async function injectedRunAllExport(options) {
       throw new Error('缺少本地依赖脚本 URL');
     }
 
-    if (!['km', 'md', 'xmind'].includes(format)) {
+    if (!['km', 'md', 'xmind', 'xmind_plus'].includes(format)) {
       throw new Error(`不支持的格式：${String(format)}`);
     }
 
@@ -236,18 +1606,36 @@ async function injectedRunAllExport(options) {
         continue;
       }
 
-      // xmind
-      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${files.length})：${f.path}` });
-      const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
-      // eslint-disable-next-line no-await-in-loop
-      const blob = await postBlob('/home/export', {
-        filename: `${safePathSegment(openRes.data.file_name || openRes.data.file_guid)}.xmind`,
-        type: 'xmind',
-        data: xmindData,
-        download: '1',
-        csrf_token: csrfToken,
-      });
-      zip.file(replaceExt(f.path, 'xmind'), blob);
+      const safeBaseName = safePathSegment(openRes.data.file_name || openRes.data.file_guid);
+
+      if (format === 'xmind') {
+        emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${files.length})：${f.path}` });
+        const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+        // eslint-disable-next-line no-await-in-loop
+        const blob = await postBlob('/home/export', {
+          filename: `${safeBaseName}.xmind`,
+          type: 'xmind',
+          data: xmindData,
+          download: '1',
+          csrf_token: csrfToken,
+        });
+        zip.file(replaceExt(f.path, 'xmind'), blob);
+        continue;
+      }
+
+      if (format === 'xmind_plus') {
+        const builder = enhancedBuilder || buildEnhancedXmindZip;
+        if (typeof builder !== 'function') {
+          throw new Error('缺少增强 XMind 构建方法');
+        }
+        emitProgress({
+          stage: 'EXPORT_XMIND_PLUS',
+          message: `正在导出 XMind 增强 (${index + 1}/${files.length})：${f.path}`,
+        });
+        const arrayBuffer = await builder(kmObject, { title: safeBaseName });
+        zip.file(replaceExt(f.path, 'xmind'), arrayBuffer);
+        continue;
+      }
     }
 
     emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
@@ -275,9 +1663,10 @@ async function injectedRunAllExport(options) {
  * - xmind: home/export
  * - km/md: 本地打包
  */
-async function injectedRunSelected(payload) {
+async function injectedRunSelected(payload, enhancedBuilderSource) {
   const progressEventName = 'BAIDU_NAOTU_EXPORT_PROGRESS';
-
+  const enhancedBuilder =
+    typeof enhancedBuilderSource === 'string' ? eval(`(${enhancedBuilderSource})`) : null;
   /**
    * 在页面侧尽量从 DOM 中获取 csrf_token（兼容未显式传入 token 的场景）
    * @returns {string | null}
@@ -422,7 +1811,7 @@ async function injectedRunSelected(payload) {
     if (!normalizedItems.length) {
       throw new Error('未选择任何文件');
     }
-    if (!['km', 'md', 'xmind'].includes(format)) {
+    if (!['km', 'md', 'xmind', 'xmind_plus'].includes(format)) {
       throw new Error(`不支持的格式：${String(format)}`);
     }
 
@@ -482,18 +1871,41 @@ async function injectedRunSelected(payload) {
         continue;
       }
 
-      // xmind
-      emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${normalizedItems.length})...` });
-      const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
-      // eslint-disable-next-line no-await-in-loop
-      const blob = await postBlob('/home/export', {
-        filename: `${fileNameBase}.xmind`,
-        type: 'xmind',
-        data: xmindData,
-        download: '1',
-        csrf_token: csrfToken,
+      if (format === 'xmind') {
+        emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${normalizedItems.length})...` });
+        const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+        // eslint-disable-next-line no-await-in-loop
+        const blob = await postBlob('/home/export', {
+          filename: `${fileNameBase}.xmind`,
+          type: 'xmind',
+          data: xmindData,
+          download: '1',
+          csrf_token: csrfToken,
+        });
+        zip.file(outputPath('xmind'), blob);
+        continue;
+      }
+
+      if (format === 'xmind_plus') {
+        if (typeof enhancedBuilder !== 'function') {
+          throw new Error('缺少增强 XMind 构建方法');
+        }
+        emitProgress({
+          stage: 'EXPORT_XMIND_PLUS',
+          message: `正在导出 XMind 增强 (${index + 1}/${normalizedItems.length})...`,
+        });
+        const arrayBuffer = await enhancedBuilder(kmObject, { title: fileNameBase });
+        zip.file(outputPath('xmind'), arrayBuffer);
+        continue;
+      }
+
+      emitProgress({
+        stage: 'EXPORT_XMIND_PLUS',
+        message: `正在导出 XMind 增强 (${index + 1}/${normalizedItems.length})...`,
       });
-      zip.file(outputPath('xmind'), blob);
+      const builder = enhancedBuilder || buildEnhancedXmindZip;
+      const arrayBuffer = await builder(kmObject, { title: fileNameBase });
+      zip.file(outputPath('xmind'), arrayBuffer);
     }
 
     emitProgress({ stage: 'ZIP', message: '正在打包 zip...' });
@@ -621,6 +2033,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     .then(async (tabId) => {
       const jszipUrl = chrome.runtime.getURL('vendor/jszip.min.js');
       const fileSaverUrl = chrome.runtime.getURL('vendor/FileSaver.min.js');
+      const enhancedBuilderSource = buildEnhancedXmindZip.toString();
 
       if (message?.type === 'RUN_SELECTED_EXPORT') {
         const payload = {
@@ -633,7 +2046,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           target: { tabId },
           world: 'MAIN',
           func: injectedRunSelected,
-          args: [payload],
+          args: [payload, enhancedBuilderSource],
         });
       }
 
@@ -648,7 +2061,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         target: { tabId },
         world: 'MAIN',
         func: injectedRunAllExport,
-        args: [options],
+        args: [options, enhancedBuilderSource],
       });
     })
     .then(() => {

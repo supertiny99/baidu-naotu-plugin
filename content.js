@@ -113,6 +113,7 @@ function ensureWidget() {
           <option value="km">KM（源文件）</option>
           <option value="md">Markdown（简化）</option>
           <option value="xmind">XMind（官方 export）</option>
+          <option value="xmind_plus">XMind 增强（含备注/图片）</option>
         </select>
       </div>
       <div class="row">
