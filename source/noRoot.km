@@ -1,0 +1,12 @@
+{
+    "data": {
+        "text": "data-no-root",
+        "children": [
+            {
+                "data": {
+                    "text": "child-node"
+                }
+            }
+        ]
+    }
+}

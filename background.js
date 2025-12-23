@@ -45,14 +45,42 @@ async function sha256Hex(buffer) {
 }
 
 /**
+ * 解析 KM 数据的根节点，兼容既有 root 结构与仅 data 的结构
+ * @param {any} kmObject
+ * @returns {any | null}
+ */
+function resolveKmRoot(kmObject) {
+  if (!kmObject || typeof kmObject !== 'object') {
+    return null;
+  }
+  if (kmObject.root && typeof kmObject.root === 'object') {
+    return kmObject.root;
+  }
+  if (kmObject.data && typeof kmObject.data === 'object') {
+    const { children: embeddedChildren, ...restData } = kmObject.data;
+    const normalizedChildren = Array.isArray(kmObject.children)
+      ? kmObject.children
+      : Array.isArray(embeddedChildren)
+        ? embeddedChildren
+        : [];
+    return {
+      data: restData,
+      children: normalizedChildren,
+    };
+  }
+  return null;
+}
+
+/**
  * 构建包含备注和图片的 XMind 压缩包（官方存储结构）
  * @param {any} kmObject
  * @param {{ title?: string }} [options]
  * @returns {Promise<ArrayBuffer>}
  */
 async function buildEnhancedXmindZip(kmObject, options = {}) {
-  if (!kmObject || typeof kmObject !== 'object' || !kmObject.root) {
-    throw new Error('KM 数据缺失 root 节点，无法导出 XMind');
+  const kmRoot = resolveKmRoot(kmObject);
+  if (!kmRoot) {
+    throw new Error('KM 数据缺失有效根节点，无法导出 XMind');
   }
   if (!window.JSZip) {
     throw new Error('JSZip 未加载，无法生成 XMind 文件');
@@ -189,7 +217,7 @@ async function buildEnhancedXmindZip(kmObject, options = {}) {
     return prepared;
   };
 
-  const preparedRoot = prepareNode(kmObject.root);
+  const preparedRoot = prepareNode(kmRoot);
   if (!preparedRoot) {
     throw new Error('脑图节点为空，无法导出 XMind');
   }
@@ -1601,7 +1629,8 @@ async function injectedRunAllExport(options, enhancedBuilderSource) {
       }
 
       if (format === 'md') {
-        const md = kmToMarkdown(kmObject);
+        const mdRoot = resolveKmRoot(kmObject);
+        const md = kmToMarkdown({ root: mdRoot });
         zip.file(replaceExt(f.path, 'md'), md || `# ${safePathSegment(openRes.data.file_name)}`);
         continue;
       }
@@ -1610,7 +1639,8 @@ async function injectedRunAllExport(options, enhancedBuilderSource) {
 
       if (format === 'xmind') {
         emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${files.length})：${f.path}` });
-        const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+        const xmindRoot = resolveKmRoot(kmObject);
+        const xmindData = xmindRoot ? JSON.stringify(xmindRoot) : '{}';
         // eslint-disable-next-line no-await-in-loop
         const blob = await postBlob('/home/export', {
           filename: `${safeBaseName}.xmind`,
@@ -1866,14 +1896,16 @@ async function injectedRunSelected(payload, enhancedBuilderSource) {
       }
 
       if (format === 'md') {
-        const md = kmToMarkdown(kmObject);
+        const mdRoot = resolveKmRoot(kmObject);
+        const md = kmToMarkdown({ root: mdRoot });
         zip.file(outputPath('md'), md || `# ${fileNameBase}`);
         continue;
       }
 
       if (format === 'xmind') {
         emitProgress({ stage: 'EXPORT_XMIND', message: `正在导出 XMind (${index + 1}/${normalizedItems.length})...` });
-        const xmindData = kmObject?.root ? JSON.stringify(kmObject.root) : '{}';
+        const xmindRoot = resolveKmRoot(kmObject);
+        const xmindData = xmindRoot ? JSON.stringify(xmindRoot) : '{}';
         // eslint-disable-next-line no-await-in-loop
         const blob = await postBlob('/home/export', {
           filename: `${fileNameBase}.xmind`,

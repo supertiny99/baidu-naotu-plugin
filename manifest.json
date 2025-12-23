@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Baidu NaoTu Batch Export",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "为百度脑图网页版提供一键批量导出（基于官方脚本 + 修复依赖加载）",
   "action": {
     "default_title": "批量导出",
